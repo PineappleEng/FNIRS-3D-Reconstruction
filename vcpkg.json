@@ -1,0 +1,14 @@
+{
+  "$schema": "https://raw.githubusercontent.com/microsoft/vcpkg-tool/main/docs/vcpkg.schema.json",
+  "name": "fnirs-head-recon",
+  "version": "0.1.0",
+  "description": "Core dependencies. COLMAP/OpenMVS with CUDA are built separately (scripts/build_deps.sh); vcpkg's colmap port can be added with the 'cuda' feature if your triplet supports it.",
+  "dependencies": [
+    "eigen3",
+    "nlohmann-json",
+    "spdlog",
+    "yaml-cpp",
+    "gtest",
+    { "name": "opencv4", "default-features": false, "features": [] }
+  ]
+}

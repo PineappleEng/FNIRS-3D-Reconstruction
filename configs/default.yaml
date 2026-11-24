@@ -1,0 +1,154 @@
+# fnirs_head_recon - default configuration (mirrors Config::DefaultConfig();
+# a unit test keeps the two in sync). Copy and edit, or override any key with
+#   fhr_reconstruct --config my.yaml --set dense.max_image_size=2000
+# Unknown keys and wrong types are rejected.
+#
+# Units: lengths in millimetres, pixels in the COLMAP convention (centre of the
+# top-left pixel = (0.5, 0.5)).
+
+# Pseudonymous identifier for this scan. Used in logs and output metadata.
+# NEVER a patient name / MRN. Allowed: [A-Za-z0-9_-]{1,64}
+scan_id: ""
+
+paths:
+  images: ""        # input folder (flat; extensions per ingest.extensions)
+  workspace: ""     # checkpointed work folder (use node-local scratch on clusters)
+  output: ""        # deliverables; default <workspace>/output
+  masks: ""         # masking.method=directory: <masks>/<original image name>.png
+  vocab_tree: ""    # local COLMAP vocabulary tree file (never a URL)
+
+logging:
+  level: info           # trace|debug|info|warn|error
+  redact_paths: true    # paths outside the workspace are logged as <external>
+
+gpu:
+  require: true         # fail fast if no CUDA device is visible
+  device_index: "-1"    # COLMAP syntax: -1 = all visible; "0" or "0,1" (relative to CUDA_VISIBLE_DEVICES)
+
+privacy:
+  anonymize_filenames: true    # ingest renames to img_0001.jpg...; map kept in <ws>/private (0600)
+  strip_image_metadata: true   # lossless EXIF/GPS/XMP/IPTC/comment removal on exported images
+
+ingest:
+  min_images: 20
+  max_images: 200
+  extensions: [".jpg", ".jpeg", ".png", ".tif", ".tiff"]
+  reject_duplicates: true      # byte-identical files
+  min_sharpness: 0.0           # variance of Laplacian @1600px (OpenCV builds); 0 disables; warns only
+  require_uniform_size: false
+
+masking:
+  method: none                 # none | directory | command
+  command: []                  # e.g. ["/opt/seg/bin/segment", "--in", "{image}", "--out", "{mask}"]
+
+camera:
+  model: OPENCV                # SIMPLE_RADIAL | RADIAL | OPENCV | FULL_OPENCV | PINHOLE | SIMPLE_PINHOLE
+  single_camera: true          # one shared intrinsics block (same body + lens + fixed zoom/focus)
+  initial_params: ""           # optional COLMAP params, comma separated (e.g. from a lab calibration)
+  default_focal_length_factor: 1.2
+
+features:                      # GPU-bound (SiftGPU)
+  backend: colmap
+  use_gpu: true
+  max_image_size: 3200
+  max_num_features: 16384
+  first_octave: -1
+  estimate_affine_shape: false # true forces CPU extraction
+  domain_size_pooling: false   # true forces CPU extraction
+  num_threads: -1
+
+matching:                      # GPU-bound matching + CPU geometric verification
+  backend: colmap
+  strategy: auto               # auto | exhaustive | sequential | vocab_tree
+  exhaustive_max_images: 120   # auto: exhaustive up to this many images
+  sequential_overlap: 15
+  vocab_tree_num_images: 50
+  use_gpu: true
+  guided_matching: true
+  max_ratio: 0.8
+  max_num_matches: 16384       # GPU matcher memory ~ N^2: 16384 fits 8 GB GPUs; 32768 needs >= 16 GB
+  num_threads: -1
+
+sfm:                           # CPU-bound (Ceres bundle adjustment)
+  backend: colmap
+  min_num_matches: 15
+  min_model_size: 10
+  multiple_models: false
+  ba_refine_focal_length: true
+  ba_refine_principal_point: false
+  ba_refine_extra_params: true
+  num_threads: -1
+
+scale:
+  method: marker               # marker | rig | manual | none
+  max_relative_uncertainty: 0.002   # 0.2 % = 0.4 mm over a 200 mm head
+  min_measurements: 2          # independent targets / baselines / distances
+  outlier_k_sigma: 3.0         # median/MAD rejection
+  triangulation:
+    min_views: 3
+    min_angle_deg: 3.0
+    max_reprojection_error_px: 2.0
+  marker:
+    dictionary: DICT_4X4_50
+    aruco_markers: []          # [{id: 0, size_mm: 30.0}, {ids: [1, 2, 3], size_mm: 30.0}]  (black-square edge)
+    charuco_boards: []         # [{squares_x: 7, squares_y: 5, square_mm: 20.0, marker_mm: 15.0,
+                               #   dictionary: DICT_4X4_50, legacy_pattern: false, first_marker_id: 0}]
+    scale_bars: []             # [{marker_a: 10, marker_b: 11, distance_mm: 300.0}]  (centre to centre)
+    ransac_threshold_mm: 1.0
+    ransac_iterations: 500
+    bootstrap_samples: 200
+  rig:
+    image_regex: "^([^_]+)_([0-9]+)\\.[A-Za-z]+$"   # group 1 = camera, group 2 = shot (matched on ORIGINAL names)
+    baselines: []              # [{camera_a: cam0, camera_b: cam1, distance_mm: 150.0}]
+    camera_centers_mm: {}      # {cam0: [0, 0, 0], cam1: [150, 0, 0]}  (all pairs used)
+  manual:
+    distances: []              # see configs/example_manual.yaml
+
+undistort:                     # CPU / IO
+  max_image_size: -1
+  blank_pixels: 0.0
+
+dense:                         # GPU-bound (dominant runtime)
+  backend: colmap              # colmap (PatchMatch, CUDA required) | openmvs
+  use_gpu: true
+  max_image_size: 2400
+  window_radius: 5
+  num_iterations: 5
+  geom_consistency: true
+  filter: true
+  fusion_min_num_pixels: 5
+  fusion_max_reproj_error: 2.0
+  fusion_max_depth_error: 0.01
+  fusion_max_normal_error: 10.0
+  openmvs:
+    bin_dir: /opt/openmvs/bin
+    resolution_level: 1
+    number_views: 8
+    extra_args: []
+
+mesh:                          # CPU / RAM-bound
+  backend: colmap_poisson      # colmap_poisson | openmvs (requires dense.backend=openmvs)
+  poisson_depth: 11            # ~0.5 mm cells over a 400 mm bounding cube at depth 11
+  poisson_trim: 7.0
+  keep_largest_component: true
+  min_component_fraction: 0.01
+  crop_radius_factor: 0.0      # >0: drop faces beyond factor * median radius
+  texture: true                # needs OpenMVS TextureMesh in dense.openmvs.bin_dir
+  texture_decimate: 0.5        # face fraction kept for the TEXTURED copy only (head_mesh.* is untouched);
+                               # OpenMVS 2.4 TextureMesh can crash (unordered_map::at) on ~3M-face meshes
+  openmvs_refine: true
+
+export:
+  mesh_formats: [ply, obj]
+  colmap_text: true
+  colmap_binary: true
+  undistorted_images: true
+
+qa:
+  min_registered_fraction: 0.9
+  max_mean_reprojection_error_px: 1.0
+  min_sparse_points: 2000
+  min_dense_points: 100000
+  min_mesh_faces: 20000
+  require_metric_scale: true
+  require_watertight: false

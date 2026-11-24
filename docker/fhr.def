@@ -1,0 +1,44 @@
+# Apptainer / Singularity definition.
+#
+# Build from the Docker image (recommended; reuses the Dockerfile):
+#   docker build -f docker/Dockerfile -t fhr:0.1.0 .
+#   apptainer build fhr_0.1.0.sif docker/fhr.def
+#
+# Or bootstrap from a registry by changing the header to:
+#   Bootstrap: docker
+#   From: <registry>/fhr:0.1.0
+#
+# Run (GPU, no network, read-only image):
+#   apptainer run --nv --containall --cleanenv \
+#       --bind /data/scan:/in:ro,/scratch/ws:/ws,/results:/out \
+#       fhr_0.1.0.sif --config /opt/fhr/share/fhr/configs/default.yaml \
+#       --scan-id S001 --images /in --workspace /ws --output /out
+#
+# Add "--net --network none" if your site allows it (requires network
+# namespaces); the binaries make no network calls regardless.
+
+Bootstrap: docker-daemon
+From: fhr:0.1.0
+
+%labels
+    org.opencontainers.image.title fnirs_head_recon
+    org.opencontainers.image.version 0.1.0
+    org.opencontainers.image.description Metric multi-view head surface reconstruction (stage 1)
+
+%environment
+    export PATH=/opt/fhr/bin:/opt/colmap/bin:$PATH
+    export LD_LIBRARY_PATH=/opt/colmap/lib:/opt/opencv/lib:/opt/openmvs/lib:$LD_LIBRARY_PATH
+    # Respect the Slurm CPU allocation for OpenMP/Ceres.
+    export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-8}
+
+%runscript
+    umask 077
+    exec /opt/fhr/bin/fhr_reconstruct "$@"
+
+%test
+    /opt/fhr/bin/fhr_reconstruct --version > /dev/null
+    /opt/fhr/bin/fhr_reconstruct --list-stages > /dev/null
+
+%help
+    fhr_reconstruct - see /opt/fhr/share/fhr/configs/default.yaml for all options.
+    Exit codes: 0 ok, 1 error, 2 QA failed, 64 usage error.

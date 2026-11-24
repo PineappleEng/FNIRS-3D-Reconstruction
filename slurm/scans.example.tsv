@@ -1,0 +1,3 @@
+# scan_id	images_dir	[extra args]
+SUBJ001_S01	/data/fnirs/SUBJ001_S01/images
+SUBJ002_S01	/data/fnirs/SUBJ002_S01/images	--set dense.max_image_size=2000

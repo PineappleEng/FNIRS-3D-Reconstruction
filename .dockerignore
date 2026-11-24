@@ -1,0 +1,8 @@
+build/
+build-*/
+.git/
+.cache/
+**/*.sif
+# never send patient data into a build context
+data/
+workspace*/

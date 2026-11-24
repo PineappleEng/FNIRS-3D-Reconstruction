@@ -1,0 +1,24 @@
+# Example: fixed multi-camera rig (e.g. 3 synchronised cameras on a vertical
+# bar, subject on a turntable). Image names like "cam0_0012.jpg" encode the
+# camera and the shot; centres come from a prior metric rig calibration.
+
+scan_id: "SUBJ012_S02"
+paths:
+  images: /data/scans/SUBJ012_S02/images
+  workspace: /scratch/fhr/SUBJ012_S02
+
+camera:
+  single_camera: false          # each rig camera has its own intrinsics
+
+matching:
+  strategy: exhaustive
+
+scale:
+  method: rig
+  min_measurements: 6
+  rig:
+    image_regex: "^(cam[0-9]+)_([0-9]+)\\.jpg$"
+    camera_centers_mm:
+      cam0: [0.0, 0.0, 0.0]
+      cam1: [0.0, 152.31, 0.0]
+      cam2: [0.0, 304.87, 0.0]

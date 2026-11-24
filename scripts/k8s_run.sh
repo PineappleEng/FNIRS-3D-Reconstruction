@@ -1,0 +1,213 @@
+#!/bin/bash
+# Run one scan on a Kubernetes GPU cluster with a pod-only account (no Jobs,
+# PVCs, Secrets or registries needed) and bring the results back:
+#
+#   scripts/k8s_run.sh <sanitized_images_dir> <local_output_dir> <config.yaml> [--set k=v ...]
+#
+#   1. refuses image folders that are not anonymised (run fhr_sanitize first:
+#      it strips EXIF/GPS and renames to img_0001.jpg ...);
+#   2. creates a pod on $NODE (Arch Linux image + the NVIDIA runtime), installs
+#      the runtime libraries, uploads this machine's build ($PREFIX + binaries);
+#   3. uploads the images, runs fhr_reconstruct (paths are overridden, so the
+#      config may contain local paths), streams the log to <out>/cluster_run.log;
+#   4. downloads <output> and the workspace logs to <local_output_dir>;
+#   5. ALWAYS deletes the pod (trap), so patient images never outlive the run.
+#
+# Environment:
+#   NODE     node to pin to   (default atocatl-gpu-05.lamod.unam.mx: L40S, CUDA 13.5
+#            driver, sm_89 - must have a driver >= the CUDA used for this build)
+#   GPUS     GPUs to request  (default 1; COLMAP uses all GPUs in the pod.
+#            GPUs are time-shared: a 2nd GPU may be the same physical card)
+#   CPUS / MEM_GB            (default 8 / 32)
+#   PREFIX   dependency prefix built by scripts/build_deps.sh (default ~/opt/fhr-deps)
+#   BUILD    build dir with apps/fhr_reconstruct (default build/release)
+#   KEEP_POD=1               keep the pod after the run (debugging only!)
+#   MAX_HOURS                hard pod lifetime (default 6)
+#
+# Exit code: the pipeline's (0 ok, 2 QA failed - results still downloaded, 1 error).
+#
+# Privacy: the cluster namespace is shared; users with pods/exec in it can
+# usually read other users' pods. Upload only sanitised images, check that your
+# ethics approval / data agreement covers processing there, and keep KEEP_POD=0.
+set -euo pipefail
+
+usage() { sed -n '2,6p' "$0" >&2; exit 64; }
+[[ $# -ge 3 ]] || usage
+IMAGES="$(realpath "$1")"; OUT="$(realpath -m "$2")"; CONFIG="$(realpath "$3")"; shift 3
+EXTRA_SETS=("$@")
+
+REPO="$(cd "$(dirname "$0")/.." && pwd)"
+NODE="${NODE:-atocatl-gpu-05.lamod.unam.mx}"
+GPUS="${GPUS:-1}"; CPUS="${CPUS:-8}"; MEM_GB="${MEM_GB:-32}"; MAX_HOURS="${MAX_HOURS:-6}"
+PREFIX="$(realpath "${PREFIX:-$HOME/opt/fhr-deps}")"
+BUILD="$(realpath "${BUILD:-$REPO/build/release}")"
+POD="fhr-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"   # no identifiers in pod names
+
+die() { echo "k8s_run: $*" >&2; exit 1; }
+
+# ---- 1. preflight (local, before anything is uploaded) ------------------------
+[[ -d "$IMAGES" ]] || die "images folder not found"
+[[ -f "$CONFIG" ]] || die "config not found"
+[[ -x "$BUILD/apps/fhr_reconstruct" ]] || die "build $BUILD/apps/fhr_reconstruct first"
+[[ -d "$PREFIX/lib" ]] || die "dependency prefix $PREFIX missing (scripts/build_deps.sh)"
+command -v kubectl >/dev/null || die "kubectl not found"
+bad=$(find "$IMAGES" -mindepth 1 -maxdepth 1 ! -regex '.*/img_[0-9][0-9][0-9][0-9]\.\(jpg\|jpeg\|png\)' | head -1)
+[[ -z "$bad" ]] || die "images folder is not sanitised (unexpected entry found). Run:
+  $BUILD/apps/fhr_sanitize <photos> <upload_dir> <local_name_map.json>"
+n=$(find "$IMAGES" -maxdepth 1 -name 'img_*' | wc -l)
+[[ "$n" -gt 0 ]] || die "no images"
+for f in "$IMAGES"/img_*.jp*g; do   # sanitiser output must carry no EXIF (APP1) segment
+  [[ -e "$f" ]] || break
+  if head -c 65536 "$f" | grep -qa 'Exif'; then die "$(basename "$f") still has EXIF metadata; run fhr_sanitize"; fi
+done
+# Overrides shared by the local check and the remote run (only paths differ).
+# GPU selection: the default gpu.device_index "-1" = every GPU in the pod.
+common=(--set dense.openmvs.bin_dir="$PREFIX/bin")
+for s in "${EXTRA_SETS[@]}"; do common+=(--set "$s"); done
+check=(--set paths.images="$IMAGES" --set paths.workspace="$OUT/.config_check" --set paths.output="$OUT/.config_check"
+       "${common[@]}")
+cfg_err=$("$BUILD/apps/fhr_reconstruct" --config "$CONFIG" "${check[@]}" --print-config 2>&1 >/dev/null) \
+  || die "config rejected locally (fix before uploading anything): $cfg_err"
+mkdir -p "$OUT"; [[ -z "$(ls -A "$OUT")" ]] || die "local output folder is not empty"
+kubectl auth can-i create pods >/dev/null || die "kubectl cannot create pods (login expired?)"
+
+TMP="$(mktemp -d)"
+cleanup() {
+  rm -rf "$TMP"
+  if [[ "${KEEP_POD:-0}" == 1 ]]; then
+    echo "k8s_run: KEEP_POD=1 -> pod $POD left running; delete with: kubectl delete pod $POD" >&2
+  else
+    kubectl delete pod "$POD" --wait=false >/dev/null 2>&1 && echo "k8s_run: pod $POD deleted" >&2 || true
+  fi
+}
+trap cleanup EXIT
+
+# ---- 2. pod + runtime ---------------------------------------------------------
+echo "k8s_run: creating pod $POD on $NODE ($GPUS GPU, $CPUS CPU, ${MEM_GB}G)"
+kubectl create -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $POD
+  labels: {app: fhr}
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: $((MAX_HOURS * 3600))
+  nodeSelector: {kubernetes.io/hostname: $NODE}
+  containers:
+    - name: fhr
+      image: archlinux:latest
+      command: ["sh", "-c", "sleep infinity"]
+      resources:
+        limits:   {memory: ${MEM_GB}G, cpu: $CPUS, nvidia.com/gpu: $GPUS}
+        requests: {memory: ${MEM_GB}G, cpu: $CPUS, nvidia.com/gpu: $GPUS}
+EOF
+for _ in $(seq 120); do   # account cannot "watch" -> poll
+  phase=$(kubectl get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+  [[ "$phase" == Running ]] && break
+  [[ "$phase" == Failed ]] && die "pod failed to start: $(kubectl describe pod "$POD" | tail -5)"
+  sleep 5
+done
+[[ "$phase" == Running ]] || die "pod not running after 10 min (no free GPU on $NODE?): $(kubectl get events \
+  --field-selector involvedObject.name="$POD" -o jsonpath='{.items[-1:].message}')"
+kx() { kubectl exec "$POD" -- "$@"; }
+
+# Verified transfers: one archive per transfer + SHA-256 on both ends, retried.
+# (Plain `kubectl cp` of large trees can stop half-way without an error.)
+put_tar() {  # put_tar <local_tar> <remote_tar>
+  local want got
+  want=$(sha256sum "$1" | cut -d' ' -f1)
+  for try in 1 2 3; do
+    kubectl cp "$1" "$POD:$2" >/dev/null 2>&1 || true
+    got=$(kx sha256sum "$2" 2>/dev/null | cut -d' ' -f1 || true)
+    [[ "$got" == "$want" ]] && return 0
+    echo "k8s_run: upload checksum mismatch (try $try), retrying" >&2
+  done
+  die "upload of $(basename "$1") failed 3 times"
+}
+get_dir() {  # get_dir <remote_parent> <name> <local_dest>
+  local want got
+  want=$(kx sh -c "cd '$1' && tar cf '/tmp/$2.tar' '$2' && sha256sum '/tmp/$2.tar'" | cut -d' ' -f1) || return 1
+  for try in 1 2 3; do
+    kubectl exec "$POD" -- cat "/tmp/$2.tar" >"$TMP/$2.tar" 2>/dev/null || true
+    got=$(sha256sum "$TMP/$2.tar" | cut -d' ' -f1)
+    if [[ "$got" == "$want" ]]; then
+      mkdir -p "$3" && tar xf "$TMP/$2.tar" -C "$3" && rm -f "$TMP/$2.tar"
+      return 0
+    fi
+    echo "k8s_run: download checksum mismatch for $2 (try $try), retrying" >&2
+  done
+  return 1
+}
+
+echo "k8s_run: installing runtime libraries in the pod (~5 GB download, CUDA)"
+# Library set = Arch packages owning everything fhr_reconstruct/colmap/OpenMVS
+# load. The NVIDIA container runtime injects driver files, hence the
+# assume-installed / overwrite flags.
+PKGS="aom blas boost-libs cblas ceres-solver cuda cudnn gflags glew google-glog lapack libavif libjpeg-turbo libjxl
+libpng libtiff libwebp onetbb opencv-cuda openexr openimageio openjpeg2 suitesparse sqlite yaml-cpp"
+kx sh -c "pacman -Syu --noconfirm --needed --overwrite /usr/lib/libGLX_indirect.so.0 \
+  --assume-installed opencl-nvidia=999 --assume-installed nvidia-utils=999 $(echo $PKGS) >/tmp/pacman.log 2>&1 \
+  || { tail -20 /tmp/pacman.log; exit 1; }; rm -rf /var/cache/pacman/pkg/*" || die "package install failed"
+
+echo "k8s_run: uploading build"
+tar czf "$TMP/bundle.tgz" -C / "${PREFIX#/}/bin" "${PREFIX#/}/lib" "${PREFIX#/}/opencv4/lib" \
+  -C "$BUILD/apps" fhr_reconstruct fhr_pose_reader
+put_tar "$TMP/bundle.tgz" /root/bundle.tgz
+kx sh -c 'cd / && tar xzf /root/bundle.tgz && mkdir -p /opt/fhr /data /work && mv /fhr_reconstruct /fhr_pose_reader /opt/fhr/ && rm /root/bundle.tgz'
+missing=$(kx sh -c "ldd /opt/fhr/fhr_reconstruct $PREFIX/bin/colmap $PREFIX/bin/OpenMVS/* 2>/dev/null | grep 'not found' | sort -u" || true)
+[[ -z "$missing" ]] || die "libraries missing in pod (Arch package versions moved on? rebuild locally after pacman -Syu):
+$missing"
+kx /opt/fhr/fhr_reconstruct --check-gpu >/dev/null || die "GPU check failed in pod"
+
+# ---- 3. data + run ------------------------------------------------------------
+echo "k8s_run: uploading $n images"
+tar cf "$TMP/images.tar" -C "$IMAGES" .
+put_tar "$TMP/images.tar" /data/images.tar
+kx sh -c 'mkdir -p /data/images && tar xf /data/images.tar -C /data/images && rm /data/images.tar'
+rm -f "$TMP/images.tar"
+kubectl cp "$CONFIG" "$POD:/root/config.yaml"
+sets=(--set paths.images=/data/images --set paths.workspace=/work/ws --set paths.output=/work/out "${common[@]}")
+{ printf '#!/bin/bash\n'; printf '%q ' /opt/fhr/fhr_reconstruct --config /root/config.yaml "${sets[@]}"
+  printf '> /work/run.log 2>&1\necho $? > /work/rc\n'; } >"$TMP/run.sh"
+kubectl cp "$TMP/run.sh" "$POD:/root/run.sh"
+
+# Detached inside the pod: a dropped kubectl connection must not kill a long run.
+echo "k8s_run: running pipeline (log: $OUT/cluster_run.log)"
+kx sh -c 'nohup bash /root/run.sh >/dev/null 2>&1 &'
+: >"$OUT/cluster_run.log"
+shown=0
+while :; do
+  sleep 20
+  phase=$(kubectl get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+  [[ "$phase" == Running ]] || die "pod stopped while running (phase: ${phase:-gone}; MAX_HOURS deadline?)"
+  if new=$(kx tail -n +$((shown + 1)) /work/run.log 2>/dev/null); then
+    if [[ -n "$new" ]]; then
+      printf '%s\n' "$new" | tee -a "$OUT/cluster_run.log"
+      shown=$(wc -l <"$OUT/cluster_run.log")
+    fi
+  fi
+  rc=$(kx cat /work/rc 2>/dev/null || true)
+  [[ -n "$rc" ]] && break
+done
+new=$(kx tail -n +$((shown + 1)) /work/run.log 2>/dev/null || true)
+[[ -n "$new" ]] && printf '%s\n' "$new" | tee -a "$OUT/cluster_run.log"
+
+# ---- 4. results ---------------------------------------------------------------
+echo "k8s_run: downloading results"
+dl_ok=1
+if kx test -d /work/out; then
+  get_dir /work out "$TMP/dl" && mv "$TMP/dl/out" "$OUT/output" || dl_ok=0
+else
+  echo "k8s_run: pipeline produced no output folder" >&2
+fi
+get_dir /work/ws logs "$OUT" || echo "k8s_run: could not download workspace logs" >&2
+[[ -f "$OUT/output/qa_report.txt" ]] && cat "$OUT/output/qa_report.txt"
+if [[ "$dl_ok" == 0 ]]; then
+  if [[ "${KEEP_POD:-0}" != 1 ]]; then
+    echo "k8s_run: results download FAILED; re-run with KEEP_POD=1 to retrieve them manually" >&2
+  fi
+  exit 1
+fi
+echo "k8s_run: pipeline exit code $rc; results in $OUT (download verified by SHA-256)"
+exit "$rc"

@@ -1,0 +1,29 @@
+# Example: no markers in the scene; a known distance between two points was
+# measured with a caliper (e.g. between two fiducial stickers). Run up to the
+# SfM stage first, pick the points in the anonymised workspace images
+# (<workspace>/images/img_XXXX.jpg), then run the rest:
+#
+#   fhr_reconstruct --config example_manual.yaml --until sfm
+#   # ... edit scale.manual.distances ...
+#   fhr_reconstruct --config example_manual.yaml
+
+scan_id: "SUBJ003_S01"
+paths:
+  images: /data/scans/SUBJ003_S01/images
+  workspace: /scratch/fhr/SUBJ003_S01
+
+scale:
+  method: manual
+  min_measurements: 1
+  manual:
+    distances:
+      - label: sticker_left_right
+        distance_mm: 142.6
+        point_a:
+          observations:
+            - {image: img_0004.jpg, x: 1834.0, y: 1210.5, pixel_convention: opencv}
+            - {image: img_0011.jpg, x: 2290.0, y: 1185.0, pixel_convention: opencv}
+        point_b:
+          observations:
+            - {image: img_0007.jpg, x: 1502.5, y: 1320.0, pixel_convention: opencv}
+            - {image: img_0015.jpg, x: 2011.0, y: 1299.0, pixel_convention: opencv}
