@@ -117,14 +117,25 @@ CMake options: `FHR_WITH_COLMAP`, `FHR_WITH_OPENCV`, `FHR_WITH_CUDA`, `FHR_WITH_
 ### Container images
 
 ```bash
-docker build -f docker/Dockerfile -t fhr:0.1.0 --build-arg CUDA_ARCHS="89" --build-arg JOBS=4 .   # 75/86/89/90/120
+docker build -f docker/Dockerfile -t fhr:0.1.0 --build-arg JOBS=4 .   # all GPU generations (75/86/89/120)
+docker build -f docker/Dockerfile -t fhr:0.1.0 --build-arg CUDA_ARCHS=89 --build-arg JOBS=4 .   # one GPU type, faster
 apptainer build fhr_0.1.0.sif docker/fhr.def          # bootstraps from the local docker image
 ```
 
-The Dockerfile pins the versions this project was verified with (COLMAP 4.2.1, OpenMVS 2.4.0). For a single
-8 GB consumer GPU (e.g. Windows + Docker Desktop/WSL2) use `--config /opt/fhr/share/fhr/configs/local_8gb.yaml`.
-The image build runs the unit tests and installs into `/opt/fhr`. The entrypoint sets `umask 077`, and the
-container runs as an unprivileged user.
+The Dockerfile pins the versions this project was verified with (COLMAP 4.2.1, OpenMVS 2.4.0, OpenCV 4.14,
+OpenImageIO 2.5, CGAL 6.0). It has two stages: the build stage compiles everything and runs the unit tests,
+and `docker/collect_runtime.sh` works out (with `ldd` + `dpkg -S`) exactly which shared libraries and Ubuntu/CUDA
+runtime packages the shipped programs need. The final image is based on `nvidia/cuda:12.8.1-base` and holds
+only those: about 1.1 GB unpacked, 0.3 GB compressed. Its build fails if any program has an unresolved library
+(apart from the NVIDIA driver library, which `--gpus` injects). Third-party licences and the exact source
+revisions are in `/usr/share/doc/fhr-third-party/` (OpenMVS is AGPL-3.0; VCG and parts of CGAL are GPL).
+
+For a single 8 GB consumer GPU (e.g. Windows + Docker Desktop/WSL2) use
+`--config /opt/fhr/share/fhr/configs/local_8gb.yaml`. The entrypoint sets `umask 077`, and the container runs
+as an unprivileged user (uid 10001) that owns `/ws` and `/out`, so named volumes there are writable. On a Linux
+host, bind-mounted folders keep their host permissions: run with `--user "$(id -u):$(id -g)"` and bind-mount the
+workspace too (`-v ~/scans/ws:/ws`) so the container can write as you. Docker Desktop on Windows/macOS does not
+have this restriction.
 
 ---
 
