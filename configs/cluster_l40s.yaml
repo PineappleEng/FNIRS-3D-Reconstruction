@@ -1,11 +1,10 @@
-# Hardware profile for one NVIDIA L40S (46 GB) on the Kubernetes cluster.
+# Hardware profile for one data-centre GPU with ~48 GB (e.g. NVIDIA L40S, A6000).
 # It holds only performance/quality settings, no scan-specific values: layer it
 # UNDER a scan config (later files win):
 #
 #   fhr_reconstruct --config configs/cluster_l40s.yaml --config my_scan.yaml
 #
-# scripts/k8s_run.sh applies it automatically on the default L40S node
-# (PROFILE=... to choose another, PROFILE= to disable).
+# With scripts/k8s_run.sh: PROFILE=configs/cluster_l40s.yaml NODE=<node> scripts/k8s_run.sh ...
 #
 # Sized for <= 200 photos of ~12 MP. Needs ~64 GB of pod RAM (k8s_run.sh
 # default MEM_GB=64). If the GPU is time-shared with another heavy job and

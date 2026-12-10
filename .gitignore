@@ -75,3 +75,7 @@ data/
 workspace*/
 results/
 logs/
+
+# Python bytecode
+__pycache__/
+*.pyc

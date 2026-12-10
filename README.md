@@ -62,7 +62,8 @@ tests/                GoogleTest: geometry, config, checkpoint, IO, mesh, pose e
 scripts/              read_poses.py (NumPy reader), build_deps.sh (COLMAP/OpenMVS with CUDA),
                       k8s_run.sh (run one scan on a pod-only Kubernetes GPU cluster)
 configs/              default.yaml (all options, documented), example_{charuco,rig,manual}.yaml,
-                      cluster_l40s.yaml (hardware profile for a 46 GB L40S, layered under a scan config)
+                      hardware profiles layered under a scan config: cluster_l40s.yaml (~48 GB GPU),
+                      local_8gb.yaml (single 8 GB consumer GPU)
 docker/               Dockerfile (CUDA), fhr.def (Apptainer)
 slurm/                fhr_single.sbatch, fhr_array.sbatch, fhr_chain.sh, scans.example.tsv
 ```
@@ -148,7 +149,8 @@ Configuration is YAML/JSON merged over the defaults (`configs/default.yaml` docu
 whole). This lets you keep a hardware profile separate from the scan config:
 
 ```bash
-fhr_reconstruct --config configs/cluster_l40s.yaml --config my_scan.yaml
+fhr_reconstruct --config configs/cluster_l40s.yaml --config my_scan.yaml   # ~48 GB data-centre GPU
+fhr_reconstruct --config configs/local_8gb.yaml   --config my_scan.yaml   # 8 GB laptop/desktop GPU
 ```
 
 A scan config that spells out a key the profile also sets (for example a copied `dense:` block) overrides
@@ -210,7 +212,8 @@ version you built with (`NODE=...`).
 # 1. anonymise + strip EXIF/GPS locally; the name map never leaves this machine
 build/release/apps/fhr_sanitize ~/photos/SUBJ001 ~/upload/SUBJ001 ~/private/SUBJ001_names.json
 # 2. run remotely, results come back to ~/results/SUBJ001
-scripts/k8s_run.sh ~/upload/SUBJ001 ~/results/SUBJ001 ~/scans/SUBJ001.yaml [key=value ...]
+NODE=<gpu-node> PROFILE=configs/cluster_l40s.yaml \
+  scripts/k8s_run.sh ~/upload/SUBJ001 ~/results/SUBJ001 ~/scans/SUBJ001.yaml [key=value ...]
 ```
 
 The script refuses non-sanitised folders and validates the config locally
@@ -226,11 +229,11 @@ always deleted at the end (`KEEP_POD=1` keeps it for debugging), and
 
 ### Hardware profile and pod resources
 
-The defaults are sized for an 8 GB laptop GPU, and the pipeline does not scale them to the GPU it gets.
-On the default L40S node, the script therefore layers `configs/cluster_l40s.yaml` under your scan config.
-Your config and any `key=value` arguments still override it:
+The defaults are sized for an 8 GB GPU, and the pipeline does not scale them to the GPU it gets. On a large
+GPU, pass a hardware profile with `PROFILE=configs/cluster_l40s.yaml`; the script layers it under your scan
+config, and your config and any `key=value` arguments still override it:
 
-| Key | Default (8 GB) | `cluster_l40s.yaml` (46 GB) |
+| Key | Default (8 GB) | `cluster_l40s.yaml` (~48 GB) |
 |---|---|---|
 | `features.max_image_size` | 3200 | 4000 |
 | `features.max_num_features` | 16384 | 32768 |
@@ -239,14 +242,13 @@ Your config and any `key=value` arguments still override it:
 | `dense.max_image_size` | 2400 | 2000 (see the benchmark below) |
 | `dense.num_src_images` | 20 | 10 (neighbour views per depth map; time grows linearly with it) |
 
-`PROFILE=<file>` selects another profile and `PROFILE=` disables it. Setting `NODE` also disables the
-default profile, because another node may have a smaller GPU. The pod requests `CPUS=16` and `MEM_GB=64` by
-default; Kubernetes kills a pod that exceeds its memory request. GPUs are time-shared, and GPU memory is not
+The pod requests `CPUS=16` and `MEM_GB=64` by default; Kubernetes kills a pod that exceeds its memory request. GPUs are time-shared, and GPU memory is not
 partitioned between the pods sharing a card. If a run fails with GPU out-of-memory while another job uses the
 card, lower `matching.max_num_matches` or `dense.max_image_size`:
 
 ```bash
-scripts/k8s_run.sh ~/upload/SUBJ001 ~/results/SUBJ001 ~/scans/SUBJ001.yaml dense.max_image_size=2400
+NODE=<gpu-node> PROFILE=configs/cluster_l40s.yaml \
+  scripts/k8s_run.sh ~/upload/SUBJ001 ~/results/SUBJ001 ~/scans/SUBJ001.yaml dense.max_image_size=2400
 ```
 
 ### Benchmark: quality vs. time (public Buddha set)
@@ -365,7 +367,6 @@ Verified on synthetic captures (tests) and on real photos:
 * **Buddha:** a dome capture where half the photos were taken sideways. 61 of 67 photos were level, with a median
   horizon tilt of 1.1 deg. Camera height and viewing pitch correlate at -0.97: the highest cameras look down, the
   steepest by 83 deg.
-* **FNIRS_Test:** 33 of 42 photos were level, with a median tilt of 1.5 deg; the higher cameras look down.
 
 For best results, keep the phone in one orientation and the horizon level, and walk around the head at one or two
 heights.
@@ -443,7 +444,7 @@ the QA exit code, and that no original file name leaks into any output.
 
 ## Verification status
 
-* **Unit tests:** all 42 pass (GCC 16, CUDA 13.5, Eigen 5.0, OpenCV 5.1).
+* **Unit tests:** all 50 pass (GCC 16, CUDA 13.5, Eigen 5.0, OpenCV 5.1).
 * **End-to-end run on real photos** (public 11-image dataset, RTX 4060 Laptop 8 GB; dependencies built with
   `scripts/build_deps.sh`: COLMAP 4.2.1 with CUDA, OpenMVS 2.4.0 with CUDA). All 11 stages ran: GPU SIFT, GPU
   matching, SfM (11/11 registered, 0.55 px), CUDA PatchMatch (~4.5 min), Poisson, OpenMVS texturing, export, QA.
@@ -481,8 +482,6 @@ square of this value, and with guided matching it runs two workers.
 * The world frame is Z-up from the photos' level horizons (`align.method: camera_up`). Yaw (facing direction) and
   anatomical alignment are left to the downstream module.
 * Supported camera models: SIMPLE_PINHOLE, PINHOLE, SIMPLE_RADIAL, RADIAL, OPENCV, FULL_OPENCV (no fisheye).
-* Re-running `dense` after a `dense.*` change now clears COLMAP's depth/normal maps. Before this fix, PatchMatch
-  skipped views whose maps existed, so stale maps were silently reused when resuming a workspace.
 * OpenMVS 2.4 `TextureMesh` crashed (`unordered_map::at`) on a ~3M-face mesh. The textured copy is therefore
   decimated (`mesh.texture_decimate`, default 0.5). If it still fails, the error suggests lowering that value.
 * Texturing requires OpenMVS. COLMAP's `MeshTextureMapping` is not wired in yet. Without OpenMVS the mesh has

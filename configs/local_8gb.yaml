@@ -1,7 +1,6 @@
 # Profile for a single consumer GPU with ~8 GB of video memory and 16 GB RAM
 # (e.g. RTX 4060/3070 laptops). Layer it alone or under a scan config:
 #   fhr_reconstruct --config configs/local_8gb.yaml --images ... --workspace ...
-# Peak VRAM measured on an RTX 4060 Laptop (8 GB) up to the dense stage: 3.8 GB.
 
 gpu:
   device_index: "0"

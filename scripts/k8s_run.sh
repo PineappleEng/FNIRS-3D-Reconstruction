@@ -7,21 +7,23 @@
 #   1. refuses image folders that are not anonymised (run fhr_sanitize first:
 #      it strips EXIF/GPS and renames to img_0001.jpg ...);
 #   2. creates a pod on $NODE (Arch Linux image + the NVIDIA runtime), installs
-#      the runtime libraries, uploads this machine's build ($PREFIX + binaries);
+#      the runtime libraries, uploads this machine's build ($PREFIX + binaries;
+#      the build must come from an Arch Linux machine, see scripts/build_deps.sh);
 #   3. uploads the images, runs fhr_reconstruct (paths are overridden, so the
 #      config may contain local paths), streams the log to <out>/cluster_run.log;
 #   4. downloads <output> and the workspace logs to <local_output_dir>;
 #   5. ALWAYS deletes the pod (trap), so patient images never outlive the run.
 #
 # Environment:
-#   NODE     node to pin to   (default atocatl-gpu-05.lamod.unam.mx: L40S, CUDA 13.5
-#            driver, sm_89 - must have a driver >= the CUDA used for this build)
+#   NODE     REQUIRED: node to pin to (kubernetes.io/hostname). Its NVIDIA driver
+#            must support the CUDA version of this build, and the build must
+#            include its GPU architecture (CUDA_ARCHS in scripts/build_deps.sh).
 #   GPUS     GPUs to request  (default 1; COLMAP uses all GPUs in the pod.
 #            GPUs are time-shared: a 2nd GPU may be the same physical card)
 #   CPUS / MEM_GB            (default 16 / 64; sized for configs/cluster_l40s.yaml)
-#   PROFILE  hardware profile layered UNDER <config.yaml> (later file wins)
-#            (default configs/cluster_l40s.yaml when NODE is not set, otherwise none;
-#            PROFILE= disables it). Extra key=value arguments override both.
+#   PROFILE  optional hardware profile layered UNDER <config.yaml> (later file
+#            wins), e.g. PROFILE=configs/cluster_l40s.yaml for a 48 GB GPU.
+#            Extra key=value arguments override both.
 #   PREFIX   dependency prefix built by scripts/build_deps.sh (default ~/opt/fhr-deps)
 #   BUILD    build dir with apps/fhr_reconstruct (default build/release)
 #   KEEP_POD=1               keep the pod after the run (debugging only!)
@@ -40,8 +42,8 @@ IMAGES="$(realpath "$1")"; OUT="$(realpath -m "$2")"; CONFIG="$(realpath "$3")";
 EXTRA_SETS=("$@")
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
-if [[ -z "${NODE+x}" ]]; then PROFILE="${PROFILE-$REPO/configs/cluster_l40s.yaml}"; else PROFILE="${PROFILE-}"; fi
-NODE="${NODE:-atocatl-gpu-05.lamod.unam.mx}"
+PROFILE="${PROFILE-}"
+[[ -n "${NODE-}" ]] || { echo "k8s_run: set NODE=<node hostname> (see: kubectl get nodes)" >&2; exit 64; }
 GPUS="${GPUS:-1}"; CPUS="${CPUS:-16}"; MEM_GB="${MEM_GB:-64}"; MAX_HOURS="${MAX_HOURS:-6}"
 PREFIX="$(realpath "${PREFIX:-$HOME/opt/fhr-deps}")"
 BUILD="$(realpath "${BUILD:-$REPO/build/release}")"
