@@ -3,6 +3,7 @@ include(GoogleTest)
 set(FHR_TEST_SOURCES
   test_checkpoint.cpp
   test_config.cpp
+  test_alignment.cpp
   test_geometry.cpp
   test_io.cpp
   test_mesh.cpp

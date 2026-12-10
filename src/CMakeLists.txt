@@ -10,6 +10,7 @@ add_library(fhr_core STATIC
   core/logging.cpp
   core/process.cpp
   core/sparse_model.cpp
+  geometry/alignment.cpp
   geometry/camera_model.cpp
   geometry/robust_stats.cpp
   geometry/transforms.cpp

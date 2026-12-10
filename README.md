@@ -61,7 +61,8 @@ apps/fhr_sanitize     anonymise + strip EXIF/GPS from a photo folder before it l
 tests/                GoogleTest: geometry, config, checkpoint, IO, mesh, pose export, scale (synthetic), pipeline (fake backends)
 scripts/              read_poses.py (NumPy reader), build_deps.sh (COLMAP/OpenMVS with CUDA),
                       k8s_run.sh (run one scan on a pod-only Kubernetes GPU cluster)
-configs/              default.yaml (all options, documented), example_{charuco,rig,manual}.yaml
+configs/              default.yaml (all options, documented), example_{charuco,rig,manual}.yaml,
+                      cluster_l40s.yaml (hardware profile for a 46 GB L40S, layered under a scan config)
 docker/               Dockerfile (CUDA), fhr.def (Apptainer)
 slurm/                fhr_single.sbatch, fhr_array.sbatch, fhr_chain.sh, scans.example.tsv
 ```
@@ -115,10 +116,12 @@ CMake options: `FHR_WITH_COLMAP`, `FHR_WITH_OPENCV`, `FHR_WITH_CUDA`, `FHR_WITH_
 ### Container images
 
 ```bash
-docker build -f docker/Dockerfile -t fhr:0.1.0 --build-arg CUDA_ARCHS="80;86;90" --build-arg COLMAP_REF=<tag> .
+docker build -f docker/Dockerfile -t fhr:0.1.0 --build-arg CUDA_ARCHS="89" --build-arg JOBS=4 .   # 75/86/89/90/120
 apptainer build fhr_0.1.0.sif docker/fhr.def          # bootstraps from the local docker image
 ```
 
+The Dockerfile pins the versions this project was verified with (COLMAP 4.2.1, OpenMVS 2.4.0). For a single
+8 GB consumer GPU (e.g. Windows + Docker Desktop/WSL2) use `--config /opt/fhr/share/fhr/configs/local_8gb.yaml`.
 The image build runs the unit tests and installs into `/opt/fhr`. The entrypoint sets `umask 077`, and the
 container runs as an unprivileged user.
 
@@ -140,8 +143,17 @@ fhr_reconstruct --list-stages | --check-gpu | --version | --config my.yaml --pri
 Exit codes: `0` ok · `1` error (see `<ws>/logs/pipeline.log`, `<ws>/manifest.json`) · `2` finished but QA failed ·
 `64` usage/config error.
 
-Configuration lives in one YAML/JSON file merged over the defaults (`configs/default.yaml` documents every
-key). `--set a.b=value` overrides any key; the value is parsed as JSON where possible. **Unknown keys and type
+Configuration is YAML/JSON merged over the defaults (`configs/default.yaml` documents every key).
+`--config` can be repeated: files are merged in order, key by key, and later files win (arrays are replaced
+whole). This lets you keep a hardware profile separate from the scan config:
+
+```bash
+fhr_reconstruct --config configs/cluster_l40s.yaml --config my_scan.yaml
+```
+
+A scan config that spells out a key the profile also sets (for example a copied `dense:` block) overrides
+the profile. Keep scan configs to the keys you actually change. `--set a.b=value` overrides every file; the
+value is parsed as JSON where possible. **Unknown keys and type
 mismatches are errors.** The resolved config and full provenance (library versions, compiler, git revision,
 CUDA runtime/driver, GPUs) are written to `<ws>/run_config.json` and `<ws>/provenance.json`, and copied to the
 output folder.
@@ -155,7 +167,7 @@ output folder.
 | `features` | **GPU** | COLMAP SiftGPU |
 | `matching` | **GPU** + CPU | `auto`: exhaustive ≤ 120 images, else vocab tree (local file) or sequential with overlap |
 | `sfm` | **CPU** | incremental SfM + bundle adjustment (Ceres); keeps the largest model |
-| `scale` | CPU (light) | marker / rig / manual; writes `scale_report.json`, then Sim(3) → `sparse/metric` |
+| `scale` | CPU (light) | marker / rig / manual scale + Z-up alignment; writes `scale_report.json`, then Sim(3) → `sparse/metric` |
 | `undistort` | I/O | PINHOLE cameras + undistorted images |
 | `dense` | **GPU** (dominant) | PatchMatch + fusion (fusion: CPU/RAM), or OpenMVS DensifyPointCloud |
 | `mesh` | **CPU/RAM** | Screened Poisson (or OpenMVS), then cleanup (largest component, degenerate faces, optional crop), optional OpenMVS texturing |
@@ -206,9 +218,67 @@ before uploading anything. It creates a pod, installs the runtime libraries
 (~5 GB, mostly CUDA) and uploads the build, images and config. The pipeline
 runs detached inside the pod, so a dropped connection doesn't kill it.
 Every transfer is checked with SHA-256 and retried, because a plain `kubectl
-cp` of a large tree was seen to stop half-way without an error. The pod is
+cp` of a large tree was seen to stop half-way without an error, and large
+`kubectl exec` streams often arrive corrupted. Downloads are therefore compressed and moved in 16 MB chunks,
+each verified and retried on its own. The pod is
 always deleted at the end (`KEEP_POD=1` keeps it for debugging), and
 `MAX_HOURS` (default 6) is a hard pod lifetime.
+
+### Hardware profile and pod resources
+
+The defaults are sized for an 8 GB laptop GPU, and the pipeline does not scale them to the GPU it gets.
+On the default L40S node, the script therefore layers `configs/cluster_l40s.yaml` under your scan config.
+Your config and any `key=value` arguments still override it:
+
+| Key | Default (8 GB) | `cluster_l40s.yaml` (46 GB) |
+|---|---|---|
+| `features.max_image_size` | 3200 | 4000 |
+| `features.max_num_features` | 16384 | 32768 |
+| `matching.exhaustive_max_images` | 120 | 200 (every pair is compared for up to 200 photos) |
+| `matching.max_num_matches` | 16384 | 32768 |
+| `dense.max_image_size` | 2400 | 2000 (see the benchmark below) |
+| `dense.num_src_images` | 20 | 10 (neighbour views per depth map; time grows linearly with it) |
+
+`PROFILE=<file>` selects another profile and `PROFILE=` disables it. Setting `NODE` also disables the
+default profile, because another node may have a smaller GPU. The pod requests `CPUS=16` and `MEM_GB=64` by
+default; Kubernetes kills a pod that exceeds its memory request. GPUs are time-shared, and GPU memory is not
+partitioned between the pods sharing a card. If a run fails with GPU out-of-memory while another job uses the
+card, lower `matching.max_num_matches` or `dense.max_image_size`:
+
+```bash
+scripts/k8s_run.sh ~/upload/SUBJ001 ~/results/SUBJ001 ~/scans/SUBJ001.yaml dense.max_image_size=2400
+```
+
+### Benchmark: quality vs. time (public Buddha set)
+
+The [AliceVision Buddha dataset](https://doi.org/10.5281/zenodo.1203283) has 67 PNG images (2736x1540),
+an idle L40S, and the cluster profile. All 67 images registered, with a reprojection error of 0.50 px.
+After a similarity alignment, camera centres are within 0.047 % (median) of the camera-ring radius of the
+dataset's reference cameras. Dense variants are scored against the full-resolution cloud with a voxel
+F-score at a tolerance of 0.1 % of the bounding-box diagonal:
+
+| Dense setting | Dense + mesh | Precision | Recall | F |
+|---|---|---|---|---|
+| full resolution (2736 px), 10 neighbours, 5 iterations | 48 min | reference | reference | reference |
+| full resolution, 6 neighbours, 4 iterations | 37 min | 0.998 | 0.941 | 0.968 |
+| **2000 px, 10 neighbours, 5 iterations** (profile) | **35 min** | 0.964 | 0.996 | **0.980** |
+
+End to end, with the profile (pod setup, about 2.5 min of SfM, dense, mesh, download), one scan takes about
+45 min. To go faster, `dense.num_iterations=4` is the next setting to try (not benchmarked). Dense dominates
+the run time, and a time-shared GPU can be twice as slow when another job is on the same card. The script
+prints the card's load at start-up.
+
+### Where the data lives
+
+The account cannot create persistent volumes, so images, workspace and results exist only in the pod's
+temporary filesystem. The script downloads `<output>` to `<local_output_dir>/output/` (the mesh is in
+`output/mesh/`) and the tool logs to `<local_output_dir>/logs/`, then deletes the pod. Checkpoints are not
+downloaded, so a changed setting means a full re-run. If the download fails after three verified attempts,
+the script exits with 1 and the results are lost with the pod. Run with `KEEP_POD=1` to keep the pod for
+manual recovery (`kubectl delete pod <name>` afterwards). Deleting the pod frees the node's disk space but
+does not securely wipe it.
+
+### Multiple GPUs
 
 `GPUS=2` gives COLMAP two GPUs (features, matching and PatchMatch). GPUs on
 shared clusters are often time-sliced, so the second GPU is not guaranteed to
@@ -238,8 +308,11 @@ output/
 ### Coordinate conventions (also embedded in every pose file under `"conventions"`)
 
 * **Units:** millimetres, for poses, points, meshes and clouds.
-* **World frame:** the reconstruction frame, **right-handed**, metric. Its origin and orientation come from SfM and
-  are **not anatomical**; the downstream module defines head coordinates (e.g. from landmarks).
+* **World frame:** right-handed and metric. With `align.method: camera_up` (the default) it is **Z-up**: +Z is the
+  vertical estimated from the photos, the origin is the point the cameras look at (about the head centre), and the
+  rotation about Z (where the nose points) is arbitrary. With `align.method: none` it is the arbitrary SfM frame.
+  Either way it is **not anatomical**; the downstream module defines head coordinates (e.g. from landmarks).
+  See [Vertical alignment](#vertical-alignment).
 * **Camera frame:** right-handed, **+X right, +Y down, +Z forward** (optical axis), the OpenCV/COLMAP convention.
 * **`world_to_camera`** (COLMAP `cam_from_world`, i.e. extrinsics): `X_cam = R · X_world + t`, as a 4×4
   `[[R, t], [0, 0, 0, 1]]`. **`camera_to_world`** is its inverse; its last column is the camera centre.
@@ -265,6 +338,37 @@ uv = project(images["img_0001.jpg"], np.array([10.0, -20.0, 30.0]))   # pixel (C
 ```
 
 ---
+
+## Vertical alignment
+
+`align.method: camera_up` (default) puts every output (sparse/dense/mesh, poses, COLMAP models) into a Z-up frame.
+The alignment is combined with the metric scale into a single similarity transform, applied right after SfM, so it
+needs no extra hardware or capture step.
+
+* **Vertical, from level horizons.** A handheld photo's horizon is level, so the vertical is perpendicular to the
+  photo's horizontal image axis: X for an upright photo, Y for one taken with the phone turned 90 degrees. This holds
+  however far the camera looks up or down. The estimate is a consensus over camera pairs, refined by least squares
+  over the photos that agree (`align.level_tolerance_deg`, default 5 deg of horizon tilt).
+* **Up versus down** is decided by majority vote of the upright photos.
+* **Origin:** the point closest to all optical axes, i.e. the point the cameras look at (about the head centre).
+* **Cross-check:** if the camera centres form a ring plane, its normal must agree within `align.max_disagreement_deg`.
+* **Yaw is not observable** from the photos. Facing direction needs anatomical landmarks and is left to the
+  downstream module.
+
+`scale_report.json` → `alignment` records the rotation, origin and diagnostics. QA adds a `vertical_alignment`
+check, which fails if fewer than half the photos are level for any common vertical, if they look in too similar
+directions, if fewer than 3 upright photos decide the sign, or if the ring-plane cross-check fails. A failed
+check means the transform is still applied but the frame should not be trusted.
+
+Verified on synthetic captures (tests) and on real photos:
+
+* **Buddha:** a dome capture where half the photos were taken sideways. 61 of 67 photos were level, with a median
+  horizon tilt of 1.1 deg. Camera height and viewing pitch correlate at -0.97: the highest cameras look down, the
+  steepest by 83 deg.
+* **FNIRS_Test:** 33 of 42 photos were level, with a median tilt of 1.5 deg; the higher cameras look down.
+
+For best results, keep the phone in one orientation and the horizon level, and walk around the head at one or two
+heights.
 
 ## Metric scale
 
@@ -374,8 +478,11 @@ square of this value, and with guided matching it runs two workers.
   with `poisson_trim` > 0 the mesh may have boundaries. Watertightness is reported, not enforced, and there is no
   explicit hole filling.
 * Only the largest SfM model is kept. A disconnected capture loses images; check `registered_fraction`.
-* The world frame is arbitrary (SfM). Gravity and anatomical alignment are left to the downstream module.
+* The world frame is Z-up from the photos' level horizons (`align.method: camera_up`). Yaw (facing direction) and
+  anatomical alignment are left to the downstream module.
 * Supported camera models: SIMPLE_PINHOLE, PINHOLE, SIMPLE_RADIAL, RADIAL, OPENCV, FULL_OPENCV (no fisheye).
+* Re-running `dense` after a `dense.*` change now clears COLMAP's depth/normal maps. Before this fix, PatchMatch
+  skipped views whose maps existed, so stale maps were silently reused when resuming a workspace.
 * OpenMVS 2.4 `TextureMesh` crashed (`unordered_map::at`) on a ~3M-face mesh. The textured copy is therefore
   decimated (`mesh.texture_decimate`, default 0.5). If it still fails, the error suggests lowering that value.
 * Texturing requires OpenMVS. COLMAP's `MeshTextureMapping` is not wired in yet. Without OpenMVS the mesh has

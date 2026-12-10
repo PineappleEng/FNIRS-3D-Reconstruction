@@ -14,6 +14,10 @@
 
 namespace fhr {
 
+/// Human-readable world-frame description from scale_report.json (its
+/// "alignment" object); null/missing -> arbitrary SfM frame.
+std::string WorldFrameDescription(const nlohmann::json& scale_report);
+
 /// Self-describing camera pose file ("fhr.camera_poses", version 1).
 ///
 /// CONVENTIONS (also embedded verbatim in every file under "conventions"):
@@ -27,6 +31,8 @@ namespace fhr {
 ///  - camera_to_world = inverse(world_to_camera); its last column is the
 ///    camera centre in world coordinates.
 ///  - Matrices are row-major nested arrays: M[row][col].
+///  - World frame: see "conventions.world_frame" (Z-up when align.method =
+///    camera_up, otherwise the arbitrary SfM frame).
 ///  - Quaternions are unit Hamilton quaternions ordered [w, x, y, z]
 ///    representing R of world_to_camera (same as COLMAP images.txt).
 ///  - Pixels: COLMAP convention, the centre of the top-left pixel is (0.5, 0.5).
@@ -34,7 +40,7 @@ namespace fhr {
 ///    ("intrinsics.cx_opencv" / "cy_opencv" are provided for convenience).
 ///  - Projection: x_n = X_cam.xy / X_cam.z; apply the model's distortion
 ///    (COLMAP equations, see "camera.model"); u = fx * x_d + cx, v = fy * y_d + cy.
-nlohmann::json ConventionsJson();
+nlohmann::json ConventionsJson(const std::string& world_frame = WorldFrameDescription(nlohmann::json()));
 
 struct PoseExportMetadata {
   std::string variant;             // "distorted" (original images) | "undistorted" (pinhole)
@@ -42,6 +48,7 @@ struct PoseExportMetadata {
   double scale_mm_per_model_unit = 1.0;
   bool metric = false;
   double scale_relative_uncertainty = 0.0;
+  std::string world_frame = WorldFrameDescription(nlohmann::json());
 };
 
 nlohmann::json BuildPoseJson(const SparseModel& model, const PoseExportMetadata& meta);

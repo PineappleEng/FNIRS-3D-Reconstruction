@@ -1,0 +1,28 @@
+# Hardware profile for one NVIDIA L40S (46 GB) on the Kubernetes cluster.
+# It holds only performance/quality settings, no scan-specific values: layer it
+# UNDER a scan config (later files win):
+#
+#   fhr_reconstruct --config configs/cluster_l40s.yaml --config my_scan.yaml
+#
+# scripts/k8s_run.sh applies it automatically on the default L40S node
+# (PROFILE=... to choose another, PROFILE= to disable).
+#
+# Sized for <= 200 photos of ~12 MP. Needs ~64 GB of pod RAM (k8s_run.sh
+# default MEM_GB=64). If the GPU is time-shared with another heavy job and
+# runs out of memory, lower matching.max_num_matches / dense.max_image_size
+# with extra key=value arguments.
+
+features:
+  max_image_size: 4000         # default 3200 (8 GB laptop); 12 MP phone photos are ~4000 px wide
+  max_num_features: 32768      # default 16384: more keypoints per photo
+
+matching:
+  exhaustive_max_images: 200   # default 120: compare every pair for up to 200 photos (best for a ring around a head)
+  max_num_matches: 32768       # default 16384: GPU matcher memory ~ N^2, needs >= 16 GB
+
+dense:
+  # Tuned on the public Buddha set (67 x 4.2 MP, L40S; see README "Benchmark"):
+  # vs. full resolution, 2000 px kept 99.6-99.8 % of the surface (recall) at
+  # 96.4 % precision (F 0.98) and cut dense from 45 to 32 min.
+  max_image_size: 2000         # default 2400
+  num_src_images: 10           # default 20: neighbour views per depth map; ~1.5x faster, enough for a ring of photos

@@ -27,6 +27,7 @@ json ReadScaleReport(const ExportContext& ctx) {
 PoseExportMetadata MetaFromScale(const json& scale, const std::string& variant, const std::string& image_dir) {
   PoseExportMetadata m;
   m.variant = variant;
+  m.world_frame = WorldFrameDescription(scale);
   m.image_dir_relative = image_dir;
   m.metric = scale.at("valid").get<bool>();
   m.scale_mm_per_model_unit = scale.at("scale_mm_per_model_unit").get<double>();

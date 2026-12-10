@@ -1,7 +1,7 @@
 // fhr_reconstruct: Stage-1 head surface reconstruction pipeline runner.
 //
 // Usage:
-//   fhr_reconstruct --config scan.yaml [--images DIR] [--workspace DIR]
+//   fhr_reconstruct --config [profile.yaml --config] scan.yaml [--images DIR] [--workspace DIR]
 //                   [--output DIR] [--scan-id ID] [--set key.path=value]...
 //                   [--from STAGE] [--until STAGE] [--force STAGE[,STAGE...]]
 //                   [--print-config] [--list-stages] [--check-gpu] [--version]
@@ -31,7 +31,9 @@ void PrintUsage() {
       R"(fhr_reconstruct - metric multi-view head surface reconstruction (stage 1)
 
 Required:
-  --config FILE            YAML or JSON config (see configs/default.yaml)
+  --config FILE            YAML or JSON config (see configs/default.yaml). Repeatable:
+                           files are layered in order, later ones win, e.g.
+                           --config configs/cluster_l40s.yaml --config scan.yaml
 
 Overrides (take precedence over the config file):
   --images DIR             input image folder           (paths.images)
@@ -56,7 +58,7 @@ Exit codes: 0 ok, 1 error, 2 QA failed, 64 usage error.
 }
 
 struct Args {
-  std::string config;
+  std::vector<std::filesystem::path> config;
   std::vector<std::string> overrides;
   std::optional<std::string> from, until;
   std::vector<std::string> force;
@@ -75,7 +77,7 @@ Args ParseArgs(int argc, char** argv) {
   for (int i = 1; i < argc; ++i) {
     const std::string f = argv[i];
     if (f == "--config")
-      a.config = need(i, f);
+      a.config.emplace_back(need(i, f));
     else if (f == "--images")
       a.overrides.push_back("paths.images=" + nlohmann::json(need(i, f)).dump());
     else if (f == "--workspace")

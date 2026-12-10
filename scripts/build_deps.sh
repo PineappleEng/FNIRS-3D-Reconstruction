@@ -5,6 +5,11 @@
 #
 #   PREFIX=$HOME/opt/fhr-deps CUDA_ARCHS=89 scripts/build_deps.sh
 #
+# CUDA_ARCHS defaults to "native" (only this machine's GPU). To run the same
+# build on cluster GPUs too (scripts/k8s_run.sh reuses it), list their
+# architectures, e.g. CUDA_ARCHS="86-real;89-real;90" for RTX 30xx/A5000 (8.6),
+# RTX 40xx/L40S (8.9) and H100 (9.0, + PTX for newer GPUs).
+#
 # Then configure this project with:
 #   cmake --preset release -DCMAKE_PREFIX_PATH="$PREFIX"
 # and point dense.openmvs.bin_dir at "$PREFIX/bin/OpenMVS".

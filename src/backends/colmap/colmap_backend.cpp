@@ -4,6 +4,9 @@
 
 #include "fhr/backends/colmap/colmap_backend.hpp"
 
+#include <fstream>
+#include <sstream>
+
 #include <colmap/controllers/feature_extraction.h>
 #include <colmap/controllers/feature_matching.h>
 #include <colmap/controllers/image_reader.h>
@@ -28,6 +31,7 @@
 
 #include "fhr/backends/colmap/colmap_version.hpp"
 #include "fhr/core/error.hpp"
+#include "fhr/io/file_utils.hpp"
 
 namespace fhr {
 
@@ -252,9 +256,33 @@ json ColmapDenseReconstructor::Reconstruct(const DenseRequest& req) {
   // Depth range: COLMAP derives it per image from the sparse points when
   // depth_min/max < 0 (default), which is correct for our metric model.
 
-  // TODO(verify): "COLMAP" workspace format + "option-all" mirror the CLI
-  // defaults of `colmap patch_match_stereo`.
-  colmap::mvs::PatchMatchController controller(pm, req.undistorted_dir, "COLMAP", "option-all");
+  // Source images per reference view. The undistorter writes
+  // stereo/patch-match.cfg with "__auto__, 20" (COLMAP's default) for every
+  // image; PatchMatch cost grows ~linearly with that number. Rewrite it into
+  // the dense work dir with our value and pass it explicitly.
+  const int num_src = config_.Get<int>("dense.num_src_images");
+  const fs::path cfg_in = req.undistorted_dir / "stereo" / "patch-match.cfg";
+  FHR_CHECK_T(StageError, fs::exists(cfg_in), "undistorted workspace has no stereo/patch-match.cfg");
+  fs::create_directories(req.work_dir);
+  const fs::path cfg_out = req.work_dir / "patch-match.cfg";
+  {
+    std::ifstream in(cfg_in);
+    std::ostringstream out;
+    std::size_t rewritten = 0;
+    for (std::string line; std::getline(in, line);) {
+      if (line.rfind("__auto__", 0) == 0) {
+        line = "__auto__, " + std::to_string(num_src);
+        ++rewritten;
+      }
+      out << line << '\n';
+    }
+    FHR_CHECK_T(StageError, rewritten > 0, "patch-match.cfg has no __auto__ source-image entries to rewrite");
+    WriteTextAtomic(cfg_out, out.str());
+  }
+
+  // "COLMAP" workspace format + "option-all" mirror the CLI defaults of
+  // `colmap patch_match_stereo`.
+  colmap::mvs::PatchMatchController controller(pm, req.undistorted_dir, "COLMAP", "option-all", cfg_out);
   controller.Run();
 
   colmap::mvs::StereoFusionOptions fo;
@@ -269,7 +297,10 @@ json ColmapDenseReconstructor::Reconstruct(const DenseRequest& req) {
   const auto& points = fusion.GetFusedPoints();
   FHR_CHECK_T(StageError, !points.empty(), "stereo fusion produced no points (PatchMatch failed? see log)");
   colmap::WriteBinaryPlyPoints(req.output_ply, points, /*write_normal=*/true, /*write_rgb=*/true);
-  return {{"backend", "colmap"}, {"input_type", input_type}, {"fused_points", points.size()}};
+  return {{"backend", "colmap"},
+          {"input_type", input_type},
+          {"num_src_images", num_src},
+          {"fused_points", points.size()}};
 }
 
 // ---- Meshing --------------------------------------------------------------------

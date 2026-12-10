@@ -82,6 +82,12 @@ static const char* kDefaultConfig = R"json(
     "ba_refine_extra_params": true,
     "num_threads": -1
   },
+  "align": {
+    "method": "camera_up",
+    "level_tolerance_deg": 5.0,
+    "max_plane_eigen_ratio": 0.25,
+    "max_disagreement_deg": 20.0
+  },
   "scale": {
     "method": "marker",
     "max_relative_uncertainty": 0.002,
@@ -120,6 +126,7 @@ static const char* kDefaultConfig = R"json(
     "max_image_size": 2400,
     "window_radius": 5,
     "num_iterations": 5,
+    "num_src_images": 20,
     "geom_consistency": true,
     "filter": true,
     "fusion_min_num_pixels": 5,
@@ -267,7 +274,8 @@ Config Config::FromJson(const json& user, const std::vector<std::string>& overri
   return cfg;
 }
 
-Config Config::Load(const fs::path& file, const std::vector<std::string>& overrides) {
+namespace {
+json ReadConfigFile(const fs::path& file) {
   std::ifstream in(file);
   FHR_CHECK_T(ConfigError, in.good(), "cannot open config file " << file.filename().string());
   std::stringstream ss;
@@ -285,7 +293,28 @@ Config Config::Load(const fs::path& file, const std::vector<std::string>& overri
   } else {
     FHR_THROW(ConfigError, "config must be .json, .yaml or .yml");
   }
-  return FromJson(user, overrides);
+  return user;
+}
+}  // namespace
+
+Config Config::Load(const fs::path& file, const std::vector<std::string>& overrides) {
+  return FromJson(ReadConfigFile(file), overrides);
+}
+
+Config Config::Load(const std::vector<fs::path>& files, const std::vector<std::string>& overrides) {
+  json merged = DefaultConfig();
+  for (const auto& f : files) {
+    const json layer = ReadConfigFile(f);
+    if (layer.is_null()) continue;  // empty file
+    try {
+      MergeChecked(merged, layer);
+    } catch (const ConfigError& e) {
+      FHR_THROW(ConfigError, f.filename().string() << ": " << e.what());
+    }
+  }
+  Config cfg(std::move(merged));
+  for (const auto& o : overrides) cfg.ApplyOverride(o);
+  return cfg;
 }
 
 void Config::ApplyOverride(const std::string& assignment) {
@@ -397,6 +426,10 @@ void Config::Validate() const {
   CheckEnum(*this, "scale.method", {"marker", "rig", "manual", "none"});
   CheckEnum(*this, "dense.backend", {"colmap", "openmvs"});
   CheckEnum(*this, "mesh.backend", {"colmap_poisson", "openmvs"});
+  CheckEnum(*this, "align.method", {"camera_up", "none"});
+  CheckRange(*this, "align.max_plane_eigen_ratio", 0.0, 1.0);
+  CheckRange(*this, "align.level_tolerance_deg", 0.5, 30.0);
+  CheckRange(*this, "align.max_disagreement_deg", 0.0, 90.0);
 
   const auto min_images = Get<int>("ingest.min_images");
   const auto max_images = Get<int>("ingest.max_images");
@@ -407,6 +440,7 @@ void Config::Validate() const {
   CheckRange(*this, "undistort.blank_pixels", 0.0, 1.0);
   CheckRange(*this, "mesh.poisson_depth", 5, 16);
   CheckRange(*this, "mesh.texture_decimate", 0.01, 1.0);
+  CheckRange(*this, "dense.num_src_images", 1, 100);
   CheckRange(*this, "qa.min_registered_fraction", 0.0, 1.0);
 
   if (Get<std::string>("matching.strategy") == "vocab_tree") {

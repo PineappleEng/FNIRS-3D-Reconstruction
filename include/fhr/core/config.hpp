@@ -27,6 +27,10 @@ class Config {
 
   /// Load from file (".json", ".yaml", ".yml") and apply overrides.
   static Config Load(const std::filesystem::path& file, const std::vector<std::string>& overrides = {});
+  /// Layered load: files are merged in order onto the defaults (a later file
+  /// overrides an earlier one, key by key; arrays are replaced whole), then
+  /// the overrides are applied. E.g. {configs/cluster_l40s.yaml, scan.yaml}.
+  static Config Load(const std::vector<std::filesystem::path>& files, const std::vector<std::string>& overrides = {});
   static Config FromJson(const nlohmann::json& user, const std::vector<std::string>& overrides = {});
 
   /// Apply a single "dotted.key=value" override. The value is parsed as JSON

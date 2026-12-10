@@ -33,10 +33,20 @@ Eigen::Matrix4d JsonToMat4(const json& j) {
 
 }  // namespace
 
-json ConventionsJson() {
+std::string WorldFrameDescription(const json& scale_report) {
+  const json a = scale_report.is_object() ? scale_report.value("alignment", json()) : json();
+  if (a.is_object() && a.value("method", "") == "camera_up") {
+    return std::string("Z-up: +Z = vertical estimated from the cameras (ring plane / photo up direction), origin = "
+                       "point the cameras look at (head centre), rotation about Z arbitrary; right-handed. Not "
+                       "anatomical.") +
+           (a.value("valid", false) ? "" : " WARNING: alignment flagged unreliable (see scale_report.json).");
+  }
+  return "Reconstruction frame (arbitrary origin/orientation from SfM), right-handed. Not anatomical.";
+}
+
+json ConventionsJson(const std::string& world_frame) {
   return {
-      {"world_frame",
-       "Reconstruction frame (arbitrary origin/orientation from SfM), right-handed, metric. Not anatomical."},
+      {"world_frame", world_frame},
       {"units", "millimetre"},
       {"camera_frame", "right-handed; +X right, +Y down, +Z forward along the optical axis (OpenCV/COLMAP)"},
       {"world_to_camera", "X_cam = R * X_world + t; 4x4 [[R,t],[0,0,0,1]] (COLMAP cam_from_world)"},
@@ -61,7 +71,7 @@ json BuildPoseJson(const SparseModel& model, const PoseExportMetadata& meta) {
   j["scale_mm_per_sfm_unit"] = meta.scale_mm_per_model_unit;
   j["scale_relative_uncertainty"] = meta.scale_relative_uncertainty;
   j["image_dir"] = meta.image_dir_relative;
-  j["conventions"] = ConventionsJson();
+  j["conventions"] = ConventionsJson(meta.world_frame);
   j["images"] = json::array();
   for (const auto& [id, img] : model.images) {
     const Camera& cam = model.cameras.at(img.camera_id);

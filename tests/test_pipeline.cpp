@@ -202,14 +202,27 @@ TEST(Pipeline, EndToEndWithCheckpoints) {
   const json name_map = ReadJsonFile(root / "ws" / "private" / "name_map.json");
   EXPECT_EQ(name_map["workspace_to_original"]["img_0002.png"], "DOE_JOHN_2.png");
 
-  // Scale recovered and applied: metric camera centres match the mm world.
+  // Scale recovered and applied, and the frame aligned (align.method=camera_up
+  // by default): the synthetic world is already Z-up with every camera looking
+  // at (0, 0, 20), so metric centres = world centres - (0, 0, 20).
   const json scale = ReadJsonFile(root / "out" / "scale_report.json");
   EXPECT_NEAR(scale["scale_mm_per_model_unit"].get<double>(), kTrueScale, 1e-6 * kTrueScale);
   const PoseSet poses = LoadPoseJson(root / "out" / "cameras" / "poses_undistorted.json");
   EXPECT_EQ(poses.units, "millimetre");
   const auto& img1 = poses.images.at("img_0001.png");
   EXPECT_EQ(img1.camera.model, CameraModelId::kPinhole);
-  EXPECT_NEAR((CameraCenter(img1.world_to_camera) - CameraCenter(world.images.at(1).cam_from_world)).norm(), 0.0, 1e-6);
+  for (const auto& [name, pi] : poses.images) {
+    const auto wid = static_cast<std::uint32_t>(std::stoul(name.substr(4, 4)));
+    const Eigen::Vector3d expected = CameraCenter(world.images.at(wid).cam_from_world) - Eigen::Vector3d(0, 0, 20);
+    EXPECT_NEAR((CameraCenter(pi.world_to_camera) - expected).norm(), 0.0, 1e-6) << name;
+  }
+  EXPECT_TRUE(scale["alignment"]["valid"].get<bool>());
+  const json pose_json = ReadJsonFile(root / "out" / "cameras" / "poses_undistorted.json");
+  EXPECT_NE(pose_json["conventions"]["world_frame"].get<std::string>().find("Z-up"), std::string::npos);
+  const json qa_align = ReadJsonFile(root / "out" / "qa_report.json");
+  bool has_align_check = false;
+  for (const auto& c : qa_align["checks"]) has_align_check |= c["name"] == "vertical_alignment" && c["passed"].get<bool>();
+  EXPECT_TRUE(has_align_check);
   EXPECT_TRUE(fs::exists(root / "out" / "cameras" / "poses_distorted.json"));
   EXPECT_TRUE(fs::exists(root / "out" / "cameras" / "colmap_distorted" / "text" / "images.txt"));
   EXPECT_TRUE(fs::exists(root / "out" / "mesh" / "head_mesh.ply"));

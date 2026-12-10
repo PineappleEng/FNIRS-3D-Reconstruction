@@ -1,0 +1,29 @@
+# Profile for a single consumer GPU with ~8 GB of video memory and 16 GB RAM
+# (e.g. RTX 4060/3070 laptops). Layer it alone or under a scan config:
+#   fhr_reconstruct --config configs/local_8gb.yaml --images ... --workspace ...
+# Peak VRAM measured on an RTX 4060 Laptop (8 GB) up to the dense stage: 3.8 GB.
+
+gpu:
+  device_index: "0"
+
+features:
+  max_image_size: 3200
+  max_num_features: 12000
+
+matching:
+  max_num_matches: 12000       # GPU matcher memory ~ N^2
+
+dense:
+  max_image_size: 1600         # main VRAM/time knob of PatchMatch
+  num_src_images: 8
+
+mesh:
+  poisson_depth: 10            # less RAM than 11, ~1 mm cells over a 400 mm cube
+  texture: true
+  texture_decimate: 0.5
+
+# Photos only (no marker/ruler): correct shape, not millimetres.
+scale:
+  method: none
+qa:
+  require_metric_scale: false

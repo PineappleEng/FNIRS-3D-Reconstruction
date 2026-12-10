@@ -2,7 +2,7 @@
 # Run one scan on a Kubernetes GPU cluster with a pod-only account (no Jobs,
 # PVCs, Secrets or registries needed) and bring the results back:
 #
-#   scripts/k8s_run.sh <sanitized_images_dir> <local_output_dir> <config.yaml> [--set k=v ...]
+#   scripts/k8s_run.sh <sanitized_images_dir> <local_output_dir> <config.yaml> [key=value ...]
 #
 #   1. refuses image folders that are not anonymised (run fhr_sanitize first:
 #      it strips EXIF/GPS and renames to img_0001.jpg ...);
@@ -18,7 +18,10 @@
 #            driver, sm_89 - must have a driver >= the CUDA used for this build)
 #   GPUS     GPUs to request  (default 1; COLMAP uses all GPUs in the pod.
 #            GPUs are time-shared: a 2nd GPU may be the same physical card)
-#   CPUS / MEM_GB            (default 8 / 32)
+#   CPUS / MEM_GB            (default 16 / 64; sized for configs/cluster_l40s.yaml)
+#   PROFILE  hardware profile layered UNDER <config.yaml> (later file wins)
+#            (default configs/cluster_l40s.yaml when NODE is not set, otherwise none;
+#            PROFILE= disables it). Extra key=value arguments override both.
 #   PREFIX   dependency prefix built by scripts/build_deps.sh (default ~/opt/fhr-deps)
 #   BUILD    build dir with apps/fhr_reconstruct (default build/release)
 #   KEEP_POD=1               keep the pod after the run (debugging only!)
@@ -37,8 +40,9 @@ IMAGES="$(realpath "$1")"; OUT="$(realpath -m "$2")"; CONFIG="$(realpath "$3")";
 EXTRA_SETS=("$@")
 
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
+if [[ -z "${NODE+x}" ]]; then PROFILE="${PROFILE-$REPO/configs/cluster_l40s.yaml}"; else PROFILE="${PROFILE-}"; fi
 NODE="${NODE:-atocatl-gpu-05.lamod.unam.mx}"
-GPUS="${GPUS:-1}"; CPUS="${CPUS:-8}"; MEM_GB="${MEM_GB:-32}"; MAX_HOURS="${MAX_HOURS:-6}"
+GPUS="${GPUS:-1}"; CPUS="${CPUS:-16}"; MEM_GB="${MEM_GB:-64}"; MAX_HOURS="${MAX_HOURS:-6}"
 PREFIX="$(realpath "${PREFIX:-$HOME/opt/fhr-deps}")"
 BUILD="$(realpath "${BUILD:-$REPO/build/release}")"
 POD="fhr-$(head -c4 /dev/urandom | od -An -tx1 | tr -d ' \n')"   # no identifiers in pod names
@@ -48,6 +52,11 @@ die() { echo "k8s_run: $*" >&2; exit 1; }
 # ---- 1. preflight (local, before anything is uploaded) ------------------------
 [[ -d "$IMAGES" ]] || die "images folder not found"
 [[ -f "$CONFIG" ]] || die "config not found"
+local_cfgs=(--config "$CONFIG"); remote_cfgs=(--config /root/config.yaml)
+if [[ -n "$PROFILE" ]]; then
+  PROFILE="$(realpath "$PROFILE")"; [[ -f "$PROFILE" ]] || die "profile not found: $PROFILE"
+  local_cfgs=(--config "$PROFILE" "${local_cfgs[@]}"); remote_cfgs=(--config /root/profile.yaml "${remote_cfgs[@]}")
+fi
 [[ -x "$BUILD/apps/fhr_reconstruct" ]] || die "build $BUILD/apps/fhr_reconstruct first"
 [[ -d "$PREFIX/lib" ]] || die "dependency prefix $PREFIX missing (scripts/build_deps.sh)"
 command -v kubectl >/dev/null || die "kubectl not found"
@@ -66,8 +75,16 @@ common=(--set dense.openmvs.bin_dir="$PREFIX/bin")
 for s in "${EXTRA_SETS[@]}"; do common+=(--set "$s"); done
 check=(--set paths.images="$IMAGES" --set paths.workspace="$OUT/.config_check" --set paths.output="$OUT/.config_check"
        "${common[@]}")
-cfg_err=$("$BUILD/apps/fhr_reconstruct" --config "$CONFIG" "${check[@]}" --print-config 2>&1 >/dev/null) \
+cfg_err=$("$BUILD/apps/fhr_reconstruct" "${local_cfgs[@]}" "${check[@]}" --print-config 2>&1 >/dev/null) \
   || die "config rejected locally (fix before uploading anything): $cfg_err"
+# Run the ingest stage locally too (counts, decoding, duplicates, image sizes):
+# its errors otherwise only show up after the upload. Uses a throw-away
+# workspace; no GPU needed.
+ING="$(mktemp -d)"
+ing_err=$("$BUILD/apps/fhr_reconstruct" "${local_cfgs[@]}" "${common[@]}" --set paths.images="$IMAGES" \
+  --set paths.workspace="$ING/ws" --set paths.output="$ING/out" --until ingest 2>&1 >/dev/null) \
+  || { rm -rf "$ING"; die "ingest check failed locally (nothing uploaded): $(printf '%s' "$ing_err" | grep -m1 -i error)"; }
+rm -rf "$ING"
 mkdir -p "$OUT"; [[ -z "$(ls -A "$OUT")" ]] || die "local output folder is not empty"
 kubectl auth can-i create pods >/dev/null || die "kubectl cannot create pods (login expired?)"
 
@@ -83,7 +100,7 @@ cleanup() {
 trap cleanup EXIT
 
 # ---- 2. pod + runtime ---------------------------------------------------------
-echo "k8s_run: creating pod $POD on $NODE ($GPUS GPU, $CPUS CPU, ${MEM_GB}G)"
+echo "k8s_run: creating pod $POD on $NODE ($GPUS GPU, $CPUS CPU, ${MEM_GB}G; profile: $(if [[ -n "$PROFILE" ]]; then basename "$PROFILE"; else echo none; fi))"
 kubectl create -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
@@ -117,27 +134,39 @@ kx() { kubectl exec "$POD" -- "$@"; }
 put_tar() {  # put_tar <local_tar> <remote_tar>
   local want got
   want=$(sha256sum "$1" | cut -d' ' -f1)
-  for try in 1 2 3; do
+  for try in 1 2 3 4 5 6; do
     kubectl cp "$1" "$POD:$2" >/dev/null 2>&1 || true
     got=$(kx sha256sum "$2" 2>/dev/null | cut -d' ' -f1 || true)
     [[ "$got" == "$want" ]] && return 0
     echo "k8s_run: upload checksum mismatch (try $try), retrying" >&2
   done
-  die "upload of $(basename "$1") failed 3 times"
+  die "upload of $(basename "$1") failed 6 times"
 }
 get_dir() {  # get_dir <remote_parent> <name> <local_dest>
-  local want got
-  want=$(kx sh -c "cd '$1' && tar cf '/tmp/$2.tar' '$2' && sha256sum '/tmp/$2.tar'" | cut -d' ' -f1) || return 1
-  for try in 1 2 3; do
-    kubectl exec "$POD" -- cat "/tmp/$2.tar" >"$TMP/$2.tar" 2>/dev/null || true
-    got=$(sha256sum "$TMP/$2.tar" | cut -d' ' -f1)
-    if [[ "$got" == "$want" ]]; then
-      mkdir -p "$3" && tar xf "$TMP/$2.tar" -C "$3" && rm -f "$TMP/$2.tar"
-      return 0
-    fi
-    echo "k8s_run: download checksum mismatch for $2 (try $try), retrying" >&2
+  # Large `kubectl exec` streams often arrive corrupted (seen: 50-80 % of
+  # 50 MB transfers). Compress, split into 16 MB chunks, verify and retry each
+  # chunk on its own, then verify the reassembled archive.
+  local want n i try got cw
+  want=$(kx sh -c "cd '$1' && rm -rf '/tmp/dl_$2' && mkdir -p '/tmp/dl_$2' && tar czf '/tmp/dl_$2/all.tgz' '$2' \
+    && sha256sum '/tmp/dl_$2/all.tgz' && cd '/tmp/dl_$2' && split -b 16M -d -a 4 all.tgz part_ && rm all.tgz" \
+    | cut -d' ' -f1) || return 1
+  n=$(kx sh -c "ls /tmp/dl_$2 | wc -l") || return 1
+  mkdir -p "$TMP/dl_$2"
+  for ((i = 0; i < n; i++)); do
+    local part; part=$(printf 'part_%04d' "$i")
+    cw=$(kx sha256sum "/tmp/dl_$2/$part" | cut -d' ' -f1) || return 1
+    for try in 1 2 3 4 5 6 7 8; do
+      kubectl exec "$POD" -- cat "/tmp/dl_$2/$part" >"$TMP/dl_$2/$part" 2>/dev/null || true
+      got=$(sha256sum "$TMP/dl_$2/$part" | cut -d' ' -f1)
+      [[ "$got" == "$cw" ]] && break
+      [[ "$try" == 8 ]] && { echo "k8s_run: chunk $part of $2 failed 8 times" >&2; return 1; }
+    done
   done
-  return 1
+  cat "$TMP/dl_$2"/part_* >"$TMP/$2.tgz"
+  got=$(sha256sum "$TMP/$2.tgz" | cut -d' ' -f1)
+  [[ "$got" == "$want" ]] || { echo "k8s_run: reassembled $2 archive checksum mismatch" >&2; return 1; }
+  mkdir -p "$3" && tar xzf "$TMP/$2.tgz" -C "$3" && rm -rf "$TMP/$2.tgz" "$TMP/dl_$2"
+  kx rm -rf "/tmp/dl_$2" || true
 }
 
 echo "k8s_run: installing runtime libraries in the pod (~5 GB download, CUDA)"
@@ -159,6 +188,10 @@ missing=$(kx sh -c "ldd /opt/fhr/fhr_reconstruct $PREFIX/bin/colmap $PREFIX/bin/
 [[ -z "$missing" ]] || die "libraries missing in pod (Arch package versions moved on? rebuild locally after pacman -Syu):
 $missing"
 kx /opt/fhr/fhr_reconstruct --check-gpu >/dev/null || die "GPU check failed in pod"
+# GPUs are time-sliced: show what the card is already doing (other pods' load
+# is not otherwise visible and can make GPU stages several times slower).
+gpu_state=$(kx nvidia-smi --query-gpu=name,utilization.gpu,memory.used,memory.total --format=csv,noheader 2>/dev/null || true)
+echo "k8s_run: GPU before start: ${gpu_state:-unknown} (util %, memory used/total)"
 
 # ---- 3. data + run ------------------------------------------------------------
 echo "k8s_run: uploading $n images"
@@ -167,8 +200,9 @@ put_tar "$TMP/images.tar" /data/images.tar
 kx sh -c 'mkdir -p /data/images && tar xf /data/images.tar -C /data/images && rm /data/images.tar'
 rm -f "$TMP/images.tar"
 kubectl cp "$CONFIG" "$POD:/root/config.yaml"
+[[ -z "$PROFILE" ]] || kubectl cp "$PROFILE" "$POD:/root/profile.yaml"
 sets=(--set paths.images=/data/images --set paths.workspace=/work/ws --set paths.output=/work/out "${common[@]}")
-{ printf '#!/bin/bash\n'; printf '%q ' /opt/fhr/fhr_reconstruct --config /root/config.yaml "${sets[@]}"
+{ printf '#!/bin/bash\n'; printf '%q ' /opt/fhr/fhr_reconstruct "${remote_cfgs[@]}" "${sets[@]}"
   printf '> /work/run.log 2>&1\necho $? > /work/rc\n'; } >"$TMP/run.sh"
 kubectl cp "$TMP/run.sh" "$POD:/root/run.sh"
 
@@ -177,10 +211,20 @@ echo "k8s_run: running pipeline (log: $OUT/cluster_run.log)"
 kx sh -c 'nohup bash /root/run.sh >/dev/null 2>&1 &'
 : >"$OUT/cluster_run.log"
 shown=0
+fails=0   # consecutive failed status queries (API hiccups / token refresh are normal on long runs)
 while :; do
   sleep 20
-  phase=$(kubectl get pod "$POD" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-  [[ "$phase" == Running ]] || die "pod stopped while running (phase: ${phase:-gone}; MAX_HOURS deadline?)"
+  st=$(kubectl get pod "$POD" -o jsonpath='{.status.phase}' 2>&1) || st="ERR:$st"
+  case "$st" in
+    Running) fails=0 ;;
+    Failed | Succeeded) die "pod stopped while running (phase: $st; MAX_HOURS deadline or OOM-kill?)" ;;
+    *NotFound*) die "pod disappeared while running (deleted externally?)" ;;
+    *)
+      fails=$((fails + 1))
+      echo "k8s_run: pod status query failed ($fails/15): ${st:0:120}" >&2
+      [[ "$fails" -lt 15 ]] || die "pod status unknown for ~5 min; last answer: ${st:0:200}"
+      continue ;;
+  esac
   if new=$(kx tail -n +$((shown + 1)) /work/run.log 2>/dev/null); then
     if [[ -n "$new" ]]; then
       printf '%s\n' "$new" | tee -a "$OUT/cluster_run.log"

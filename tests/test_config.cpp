@@ -1,3 +1,4 @@
+#include <filesystem>
 #include <fstream>
 
 #include <gtest/gtest.h>
@@ -77,6 +78,33 @@ TEST(Config, ShippedDefaultYamlMatchesBuiltInDefaults) {
   json y = YamlToJson(ss.str());
   json d = Config::DefaultConfig();
   EXPECT_EQ(y, d) << "configs/default.yaml is out of sync with DefaultConfig():\n" << json::diff(d, y).dump(2);
+}
+
+TEST(Config, LayeredConfigsLaterFileWins) {
+  const auto dir = std::filesystem::temp_directory_path() / "fhr_test_layered";
+  std::filesystem::create_directories(dir);
+  {
+    std::ofstream(dir / "a.yaml") << "matching:\n  max_num_matches: 32768\n  max_ratio: 0.7\ndense:\n  max_image_size: 3200\n";
+    std::ofstream(dir / "b.json") << R"({"matching": {"max_ratio": 0.9}, "scan_id": "S1"})";
+    std::ofstream(dir / "bad.yaml") << "matching:\n  no_such_key: 1\n";
+  }
+  Config c = Config::Load({dir / "a.yaml", dir / "b.json"}, {"dense.max_image_size=2000"});
+  EXPECT_EQ(c.Get<int>("matching.max_num_matches"), 32768);    // from a, untouched by b
+  EXPECT_DOUBLE_EQ(c.Get<double>("matching.max_ratio"), 0.9);   // b overrides a
+  EXPECT_EQ(c.Get<std::string>("scan_id"), "S1");
+  EXPECT_EQ(c.Get<int>("dense.max_image_size"), 2000);          // --set overrides every file
+  EXPECT_EQ(c.Get<int>("features.max_num_features"), 16384);    // default kept
+  EXPECT_THROW(Config::Load({dir / "a.yaml", dir / "bad.yaml"}), ConfigError);
+  std::filesystem::remove_all(dir);
+}
+
+TEST(Config, ClusterProfileLayersUnderExampleConfigs) {
+  const std::filesystem::path src(FHR_SOURCE_DIR);
+  for (const char* f : {"/configs/example_charuco.yaml", "/configs/example_rig.yaml", "/configs/example_manual.yaml"}) {
+    Config c = Config::Load({src / "configs/cluster_l40s.yaml", src / (std::string(".") + f)});
+    EXPECT_NO_THROW(c.Validate()) << f;
+    EXPECT_EQ(c.Get<int>("matching.max_num_matches"), 32768) << f;
+  }
 }
 
 TEST(Config, ExampleConfigsLoad) {

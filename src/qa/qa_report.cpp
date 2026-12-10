@@ -134,6 +134,17 @@ QaReport BuildQaReport(const QaInputs& in, const Config& cfg) {
     missing("metric_scale");
   }
 
+  // World-frame alignment (reported inside scale_report.json)
+  if (const json al = in.scale_report.is_object() ? in.scale_report.value("alignment", json()) : json();
+      al.is_object() && al.value("method", "none") != "none") {
+    m["alignment"] = al;
+    const bool ok = al.value("valid", false);
+    add("vertical_alignment", ok,
+        (ok ? std::string("Z-up, ") : std::string("UNRELIABLE, ")) +
+            std::to_string(al.value("num_level_inliers", 0)) + "/" + std::to_string(al.value("num_cameras", 0)) +
+            " photos level, median horizon tilt " + Fmt(al.value("median_horizon_tilt_deg", 0.0)) + " deg");
+  }
+
   if (!in.export_summary.is_null()) {
     m["export"] = in.export_summary;
     const auto& img = in.export_summary.value("undistorted_images", json::object());

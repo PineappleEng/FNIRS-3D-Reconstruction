@@ -10,6 +10,7 @@
 #include "fhr/core/gpu.hpp"
 #include "fhr/core/logging.hpp"
 #include "fhr/export/pose_io.hpp"
+#include "fhr/geometry/alignment.hpp"
 #include "fhr/io/colmap_text_io.hpp"
 #include "fhr/io/file_utils.hpp"
 #include "fhr/io/ply_io.hpp"
@@ -81,7 +82,7 @@ std::vector<std::string> StageSections(Stage s) {
     case Stage::kSfM:
       return {"sfm"};
     case Stage::kScale:
-      return {"scale"};
+      return {"scale", "align"};
     case Stage::kUndistort:
       return {"undistort"};
     case Stage::kDense:
@@ -351,7 +352,33 @@ Pipeline::StageOutput Pipeline::Scale() {
   spdlog::info("[scale] {} mm/unit, rel. uncertainty {:.2e} ({} of {} measurements inliers)", e.scale,
                e.relative_uncertainty, e.num_inliers, e.num_measurements);
 
-  Require(b_.sfm, "SfM").TransformModel(ws_.sparse_raw(), ws_.sparse_metric(), Sim3::PureScale(e.scale));
+  // World frame: metric scale, then (optionally) Z-up alignment, composed into
+  // ONE similarity so every downstream product shares the frame:
+  //   x_out = s * R * (x_sfm - origin)
+  Sim3 out_from_sfm = Sim3::PureScale(e.scale);
+  json scale_report = e.ToJson();
+  json align_summary = {{"method", "none"}};
+  if (config_.Get<std::string>("align.method") == "camera_up") {
+    std::vector<Rigid3> poses;
+    poses.reserve(raw.images.size());
+    for (const auto& [id, img] : raw.images) poses.push_back(img.cam_from_world);
+    CameraUpOptions ao;
+    ao.level_tolerance_deg = config_.Get<double>("align.level_tolerance_deg");
+    ao.max_plane_eigen_ratio = config_.Get<double>("align.max_plane_eigen_ratio");
+    ao.max_disagreement_deg = config_.Get<double>("align.max_disagreement_deg");
+    const CameraUpAlignment a = EstimateCameraUpAlignment(poses, ao);
+    for (const auto& w : a.warnings) spdlog::warn("[align] {}", w);
+    out_from_sfm = Sim3(e.scale, a.aligned_from_world.rotation, e.scale * a.aligned_from_world.translation);
+    align_summary = a.ToJson();
+    spdlog::info("[align] Z-up: {} of {} photos level (median horizon tilt {:.1f} deg, {} rotated 90 deg){}{}",
+                 a.num_level_inliers, a.num_cameras, a.median_horizon_tilt_deg, a.num_rotated_photos,
+                 a.plane_checked ? fmt::format(", ring plane within {:.1f} deg", a.plane_vs_level_deg) : "",
+                 a.valid ? "" : " - UNRELIABLE, see QA");
+  }
+  scale_report["alignment"] = align_summary;
+  WriteJsonAtomic(ws_.scale_report(), scale_report);
+
+  Require(b_.sfm, "SfM").TransformModel(ws_.sparse_raw(), ws_.sparse_metric(), out_from_sfm);
 
   // Sanity check: a similarity must not change reprojection errors.
   const SparseModel metric = ReadColmapTextModel(ws_.sparse_metric());
@@ -361,6 +388,8 @@ Pipeline::StageOutput Pipeline::Scale() {
               "scaling changed reprojection error (" << err_raw << " -> " << err_metric << ")");
 
   json summary = {{"scale_mm_per_model_unit", e.scale},
+                  {"alignment", align_summary.value("method", "none")},
+                  {"alignment_valid", align_summary.value("valid", false)},
                   {"relative_uncertainty", e.relative_uncertainty},
                   {"valid", e.valid},
                   {"num_inliers", e.num_inliers},
@@ -387,7 +416,16 @@ Pipeline::StageOutput Pipeline::Undistort() {
 Pipeline::StageOutput Pipeline::Dense() {
   RemoveIfExists(ws_.dense_dir());
   fs::create_directories(ws_.dense_dir());
-  // Note: COLMAP PatchMatch writes depth maps into undistorted/stereo/.
+  // COLMAP PatchMatch writes depth/normal maps into undistorted/stereo/ and
+  // SKIPS views whose maps already exist, so a re-run after a dense.* change
+  // would silently reuse stale maps. Clear them (keep the *.cfg files).
+  for (const char* sub : {"depth_maps", "normal_maps", "consistency_graphs"}) {
+    const fs::path d = ws_.undistorted() / "stereo" / sub;
+    if (fs::exists(d)) {
+      RemoveIfExists(d);
+      fs::create_directories(d);
+    }
+  }
   DenseRequest req{ws_.undistorted(), ws_.dense_dir(), ws_.dense_ply(), ws_.logs()};
   json summary = Require(b_.dense, "dense reconstruction").Reconstruct(req);
   FHR_CHECK_T(StageError, fs::exists(ws_.dense_ply()), "dense backend produced no point cloud");
@@ -469,7 +507,7 @@ Pipeline::StageOutput Pipeline::Export() {
   meta["scale"] = {{"mm_per_sfm_unit", scale.value("scale_mm_per_model_unit", 1.0)},
                    {"relative_uncertainty", scale.value("relative_uncertainty", 0.0)},
                    {"method", scale.value("method", "")}};
-  meta["conventions"] = ConventionsJson();
+  meta["conventions"] = ConventionsJson(WorldFrameDescription(scale));
   meta["files"] = {{"mesh", "mesh/head_mesh.ply, mesh/head_mesh.obj"},
                    {"textured_mesh", "mesh/textured/ (if present)"},
                    {"dense_cloud", "dense/dense_cloud.ply"},

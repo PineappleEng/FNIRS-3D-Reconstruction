@@ -1,6 +1,8 @@
 # fnirs_head_recon - default configuration (mirrors Config::DefaultConfig();
 # a unit test keeps the two in sync). Copy and edit, or override any key with
 #   fhr_reconstruct --config my.yaml --set dense.max_image_size=2000
+# --config can be repeated; later files win, e.g. a hardware profile under a scan:
+#   fhr_reconstruct --config configs/cluster_l40s.yaml --config my.yaml
 # Unknown keys and wrong types are rejected.
 #
 # Units: lengths in millimetres, pixels in the COLMAP convention (centre of the
@@ -79,6 +81,14 @@ sfm:                           # CPU-bound (Ceres bundle adjustment)
   ba_refine_extra_params: true
   num_threads: -1
 
+align:                         # world frame of ALL outputs (applied with the scale, right after SfM)
+  method: camera_up            # camera_up: Z-up from the photos' level horizons (handheld, upright or rotated
+                               # 90 deg), origin = point the cameras look at (head centre), yaw arbitrary.
+                               # none: arbitrary SfM frame
+  level_tolerance_deg: 5.0     # horizon tilt a photo may have and still count as level
+  max_plane_eigen_ratio: 0.25  # camera centres form a "ring plane" (cross-check) below this flatness ratio
+  max_disagreement_deg: 20.0   # ring-plane normal vs. level-horizon vertical; above -> QA fails
+
 scale:
   method: marker               # marker | rig | manual | none
   max_relative_uncertainty: 0.002   # 0.2 % = 0.4 mm over a 200 mm head
@@ -114,6 +124,8 @@ dense:                         # GPU-bound (dominant runtime)
   max_image_size: 2400
   window_radius: 5
   num_iterations: 5
+  num_src_images: 20           # neighbour views per depth map (COLMAP default); time ~ linear in this.
+                               # 8-12 is enough for a dense ring of photos around a head
   geom_consistency: true
   filter: true
   fusion_min_num_pixels: 5
